@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from fl_studio_mcp.utils import paths
-from fl_studio_mcp.utils.midi_response import ResponseAssembler
+from fl_studio_mcp.utils.midi_response import ResponseAssembler, encode_command
 from fl_studio_mcp.utils.ports import describe_choice, find_port
 
 
@@ -237,6 +237,25 @@ class MIDIConnection:
                     self._error or "Failed to connect to FL Studio via MIDI"
                 )
 
+    def _send_command_over_midi(self, command_text: str) -> bool:
+        """Send the command as sysex, bypassing the filesystem entirely.
+
+        Some FL Studio builds have a completely read-only scripting
+        filesystem, so the command file cannot be read there either.  This
+        is the primary transport; the file + note trigger remains as a
+        fallback for MIDI drivers that cannot send sysex.
+
+        Returns True when the command was sent over MIDI.
+        """
+        try:
+            import mido
+            for chunk in encode_command(command_text):
+                message = mido.Message("sysex", data=bytes(chunk[1:-1]))
+                self._port.send(message)
+            return True
+        except Exception:
+            return False
+
     def _write_command(self, command: dict[str, Any]) -> None:
         """Write the command file atomically.
 
@@ -267,14 +286,9 @@ class MIDIConnection:
             "params": params or {},
         }
 
-        try:
-            self._write_command(command)
-        except Exception as e:
-            return {"success": False, "error": f"Failed to write command file: {e}"}
-
-        # Keep the response file in place: older FL Studio interpreters can
-        # write to an existing file but cannot create a new one.  Empty it
-        # instead of deleting it.
+        # Clear both response channels *before* sending the command.  The
+        # controller can answer very quickly, so clearing afterwards could
+        # throw away a response that already arrived.
         try:
             if self._response_file.exists():
                 self._response_file.write_text("", encoding="utf-8")
@@ -286,12 +300,21 @@ class MIDIConnection:
         self._midi_response = None
         self._midi_response_event.clear()
 
-        try:
-            import mido
-            trigger_msg = mido.Message("note_on", note=self.TRIGGER_NOTE, velocity=127)
-            self._port.send(trigger_msg)
-        except Exception as e:
-            return {"success": False, "error": f"Failed to send MIDI trigger: {e}"}
+        command_text = json.dumps(command, indent=2)
+        sent_over_midi = self._send_command_over_midi(command_text)
+        if not sent_over_midi:
+            try:
+                self._write_command(command)
+            except Exception as e:
+                return {"success": False, "error": f"Failed to write command file: {e}"}
+
+        if not sent_over_midi:
+            try:
+                import mido
+                trigger_msg = mido.Message("note_on", note=self.TRIGGER_NOTE, velocity=127)
+                self._port.send(trigger_msg)
+            except Exception as e:
+                return {"success": False, "error": f"Failed to send MIDI trigger: {e}"}
 
         return self._wait_for_response(timeout, request_id)
 

@@ -25,16 +25,27 @@ controller chunks the payload.
 
 from __future__ import annotations
 
-#: Manufacturer id of the response messages.
+#: Manufacturer id of the response messages (FL Studio -> server). "MC".
 MANUFACTURER = bytes((0x7D, 0x4D, 0x43))
+
+#: Manufacturer id of the command messages (server -> FL Studio). "MR".
+COMMAND_MANUFACTURER = bytes((0x7D, 0x4D, 0x52))
+
+#: Every framed message we understand.
+ALL_MANUFACTURERS = (MANUFACTURER, COMMAND_MANUFACTURER)
 
 #: Number of header bytes before the payload: manufacturer + seq + length.
 HEADER_SIZE = 7
 
 
-def encode_chunk(index: int, total: int, payload: bytes) -> bytes:
-    """Build one system exclusive chunk of a response."""
-    header = MANUFACTURER + bytes(
+def encode_chunk(
+    index: int,
+    total: int,
+    payload: bytes,
+    manufacturer: bytes = MANUFACTURER,
+) -> bytes:
+    """Build one system exclusive chunk of a message."""
+    header = manufacturer + bytes(
         (
             index & 0x7F,
             (total >> 14) & 0x7F,
@@ -47,23 +58,37 @@ def encode_chunk(index: int, total: int, payload: bytes) -> bytes:
 
 def encode_response(text: str, chunk_size: int = 700) -> list[bytes]:
     """Split a response into system exclusive messages."""
+    return _encode(text, MANUFACTURER, chunk_size)
+
+
+def encode_command(text: str, chunk_size: int = 700) -> list[bytes]:
+    """Split a command into system exclusive messages."""
+    return _encode(text, COMMAND_MANUFACTURER, chunk_size)
+
+
+def _encode(text: str, manufacturer: bytes, chunk_size: int) -> list[bytes]:
     payload = text.encode("ascii", "replace")
     total = len(payload)
     chunks: list[bytes] = []
     offset = 0
     while offset < total:
-        chunks.append(encode_chunk(len(chunks), total, payload[offset : offset + chunk_size]))
+        chunks.append(
+            encode_chunk(len(chunks), total, payload[offset : offset + chunk_size], manufacturer)
+        )
         offset += chunk_size
     if not chunks:
-        chunks.append(encode_chunk(0, 0, b""))
+        chunks.append(encode_chunk(0, 0, b"", manufacturer))
     return chunks
 
 
-def parse_chunk(data: bytes) -> tuple[int, int, bytes] | None:
+def parse_framed(
+    data: bytes,
+    accepted: tuple[bytes, ...] = ALL_MANUFACTURERS,
+) -> tuple[bytes, int, int, bytes] | None:
     """Parse one system exclusive message.
 
-    Returns ``(index, total, payload)`` or ``None`` when the message is not
-    one of ours.
+    Returns ``(manufacturer, index, total, payload)`` or ``None`` when the
+    message is not one of ours.
     """
     if not data:
         return None
@@ -74,30 +99,44 @@ def parse_chunk(data: bytes) -> tuple[int, int, bytes] | None:
     if body and body[-1] == 0xF7:
         body = body[:-1]
 
-    if len(body) < HEADER_SIZE or body[: len(MANUFACTURER)] != MANUFACTURER:
+    if len(body) < HEADER_SIZE:
         return None
 
-    index = body[len(MANUFACTURER)] & 0x7F
-    length_bytes = body[len(MANUFACTURER) + 1 : len(MANUFACTURER) + 4]
+    manufacturer = body[:3]
+    if manufacturer not in accepted:
+        return None
+
+    index = body[3] & 0x7F
+    length_bytes = body[4:7]
     total = (length_bytes[0] << 14) | (length_bytes[1] << 7) | length_bytes[2]
     payload = body[HEADER_SIZE:]
+    return manufacturer, index, total, payload
+
+
+def parse_chunk(data: bytes) -> tuple[int, int, bytes] | None:
+    """Parse a response message (backwards compatible 3-tuple)."""
+    result = parse_framed(data, (MANUFACTURER,))
+    if result is None:
+        return None
+    _, index, total, payload = result
     return index, total, payload
 
 
 class ResponseAssembler:
     """Collects response chunks and yields the complete payload."""
 
-    def __init__(self) -> None:
+    def __init__(self, accepted: tuple[bytes, ...] = (MANUFACTURER,)) -> None:
+        self._accepted = accepted
         self._chunks: dict[int, bytes] = {}
         self._total: int | None = None
 
     def add(self, data: bytes) -> str | None:
-        """Add one chunk; return the full response once it is complete."""
-        parsed = parse_chunk(data)
+        """Add one chunk; return the full message once it is complete."""
+        parsed = parse_framed(data, self._accepted)
         if parsed is None:
             return None
 
-        index, total, payload = parsed
+        _, index, total, payload = parsed
         if self._total is None:
             self._total = total
         elif total != self._total:
@@ -127,3 +166,10 @@ class ResponseAssembler:
         """Forget any partially received response."""
         self._chunks.clear()
         self._total = None
+
+
+class CommandAssembler(ResponseAssembler):
+    """Collects the sysex chunks of a command sent by the server."""
+
+    def __init__(self) -> None:
+        super().__init__((COMMAND_MANUFACTURER,))
