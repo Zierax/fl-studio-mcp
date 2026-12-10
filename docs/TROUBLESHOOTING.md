@@ -34,7 +34,7 @@ well as on FL Studio 2025. Nothing has to be installed.
 
 If you still see this error, an **old copy of the script** is running:
 
-1. Check **View → Script output**: the banner must say `MCP_VERSION: 6`.
+1. Check **View → Script output**: the banner must say `MCP_VERSION: 7`.
    Versions 2 and older imported `json` and fail on FL Studio 21.
 2. Copy the current `fl_controller/device_FLStudioMCP.py` over the one in
    `Settings/Hardware/FLStudioMCP/`.
@@ -87,6 +87,36 @@ If the second line says `NOT assigned`, set the output port as described
 above.  `fl_diagnostics()` reports the same information under
 `fl_studio.file_access`, `fl_studio.midi_out_assigned` and
 `fl_studio.response_channel`.
+
+## "No command file found" even though the file exists
+
+On some FL Studio 21.0.3 installations the sandbox is even stricter:
+`_io.open()` is refused for **reading** as well as writing.  The controller
+can see that `mcp_command.json` exists on disk but cannot open it, so it
+answers `No command file found` over the MIDI response channel.
+
+**v1.3.0 could not fix this** — it only moved the response to MIDI.  Since
+**v1.4.0** the server sends the *command* over sysex as well, so the bridge
+works with **no filesystem access at all**:
+
+```
+server --sysex--> controller  (command)
+controller --sysex--> server  (response)
+```
+
+The note-127/file trigger is kept as a fallback for drivers that cannot
+send sysex.  Both directions carry a request id, so a command delivered
+through both channels is executed only once.
+
+Check the **Script output** at startup:
+
+```
+[MCP] file access: BLOCKED (File access disabled) -- responses will be sent over MIDI
+[MCP] MIDI out: assigned, response channel available
+```
+
+Then run `fl_diagnostics()`.  If the returned diagnostics no longer report
+`No command file found`, the sysex command channel is working.
 
 ## Tools time out ("no response", "timeout")
 
@@ -167,7 +197,7 @@ working. If only some tools fail, check the **Script output** pane:
 The script hot-reloads only when the version marker changed:
 
 ```
-MCP_VERSION = 6
+MCP_VERSION = 7
 ```
 
 If you edit the file but reuse the same version number, FL Studio keeps the

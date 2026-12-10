@@ -123,6 +123,15 @@ reassembles the chunks and correlates them with the request id.  This
 requires the controller to have an **output port** assigned in FL Studio
 MIDI Settings (set it to the same port number as the input port).
 
+On the strictest builds (observed on FL Studio 21.0.3, build 3517) even
+reading the command file is refused.  Since v1.4.0 the **command** also
+travels over sysex, under a second manufacturer id so the two directions
+cannot be confused.  The controller reassembles it in `OnSysEx()` and
+executes it without touching the filesystem.  The file + note-127 path is
+kept as a fallback, and the request id prevents a command delivered by
+both channels from running twice.  The bridge therefore works with zero
+filesystem access in either direction.
+
 `fl_diagnostics()` reports `file_access`, `midi_out_assigned` and
 `response_channel` so the active channel is never a guess.  The controller
 also prints the result of a file-access probe to the Script output at

@@ -98,15 +98,15 @@ uv sync
    master sync` should be off).
 6. **Set the Output port to the same port number as the Input port.**  FL
    Studio's older scripting interpreters have a read-only filesystem, so
-   the controller answers over MIDI instead of writing a response file.
-   This two-way setup is what makes that possible — without it the server
-   will time out on FL Studio 21 and older.
+   commands and responses travel over MIDI instead of through files.  This
+   two-way setup is what makes that possible — without it the server will
+   time out on FL Studio 21 and older.
 
 When FL Studio starts the script you should see (in **View → Script output**):
 
 ```
 FL Studio MCP Controller initialized
-MCP_VERSION: 6
+MCP_VERSION: 7
 Command file: ...\Settings\Hardware\FLStudioMCP\mcp_command.json
 Response file: ...\Settings\Hardware\FLStudioMCP\mcp_response.json
 [MCP] file access: BLOCKED (File access disabled) -- responses will be sent over MIDI

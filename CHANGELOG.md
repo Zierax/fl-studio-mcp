@@ -8,6 +8,32 @@ The controller script carries its own `MCP_VERSION` hot-reload counter,
 which is independent of the package version — see
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#versioning--releases).
 
+## [v1.4.0] — 2026-11-20
+
+### Fixed
+
+- **No filesystem access at all no longer breaks the bridge.** A third
+  finding in issue #2 showed that on some FL Studio 21.0.3 installs
+  `_io.open()` is blocked for *reading* too, so the controller answered
+  "No command file found" even though the server had written the command.
+  The **command** now travels over sysex as well, under a distinct
+  manufacturer id, and is reassembled in `OnSysEx()`.  Both directions are
+  now fully MIDI-based when the filesystem is unavailable.
+- Commands delivered through both the file and MIDI channels are executed
+  only once, using the request id.
+- Pending responses are cleared *before* a command is sent, so a fast
+  controller response can no longer be discarded.
+
+### Added
+
+- `encode_command()` / `CommandAssembler` in `utils/midi_response.py`.
+- `tests/test_no_filesystem.py` — a complete round-trip with both file
+  reads and writes refused.
+
+### Changed
+
+- `MCP_VERSION` bumped to **7**.
+
 ## [v1.3.0] — 2026-11-17
 
 ### Fixed
@@ -133,7 +159,8 @@ which is independent of the package version — see
   playlist), the MIDI + JSON bridge, and the Claude/Codex MCP
   configuration.
 
-[Unreleased]: https://github.com/Zierax/fl-studio-mcp/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/Zierax/fl-studio-mcp/compare/v1.4.0...HEAD
+[v1.4.0]: https://github.com/Zierax/fl-studio-mcp/compare/v1.3.0...v1.4.0
 [v1.3.0]: https://github.com/Zierax/fl-studio-mcp/compare/v1.2.0...v1.3.0
 [v1.2.0]: https://github.com/Zierax/fl-studio-mcp/compare/v1.1.1...v1.2.0
 [v1.1.1]: https://github.com/Zierax/fl-studio-mcp/compare/v1.1.0...v1.1.1
