@@ -44,7 +44,7 @@ import plugins
 import transport
 
 # Hot-reload marker. Bump this to make FL Studio reload the script.
-MCP_VERSION = 6
+MCP_VERSION = 7
 
 try:
     import general
@@ -551,6 +551,128 @@ def _send_response_over_midi(text):
 
 
 # =============================================================================
+# COMMAND ASSEMBLER (server -> FL Studio over sysex)
+#
+# Some FL Studio builds have a completely read-only filesystem, so even the
+# command file cannot be read.  The server then sends the command as sysex
+# messages with the same framing as the response channel, but under a
+# different manufacturer id.
+# =============================================================================
+
+COMMAND_MANUFACTURER = bytes((0x7D, 0x4D, 0x52))
+
+_command_chunks = {}
+_command_total = None
+_last_command_id = None
+
+
+def _parse_command_chunk(data):
+    """Parse one command chunk; return (index, total, payload) or None."""
+    if not data:
+        return None
+    body = data
+    if body[0] == 0xF0:
+        body = body[1:]
+    if body and body[-1] == 0xF7:
+        body = body[:-1]
+    if len(body) < 7 or body[:3] != COMMAND_MANUFACTURER:
+        return None
+    index = body[3] & 0x7F
+    total = (body[4] << 14) | (body[5] << 7) | body[6]
+    return index, total, body[7:]
+
+
+def _add_command_chunk(data):
+    """Add a command chunk; return the full command text when complete."""
+    global _command_chunks, _command_total
+
+    parsed = _parse_command_chunk(data)
+    if parsed is None:
+        return None
+    index, total, payload = parsed
+
+    if _command_total is None or _command_total != total:
+        _command_chunks = {}
+        _command_total = total
+
+    _command_chunks[index] = payload
+
+    count = len(_command_chunks)
+    if count > 0 and all(i in _command_chunks for i in range(count)):
+        joined = b"".join(_command_chunks[i] for i in range(count))
+        if len(joined) == _command_total:
+            _command_chunks = {}
+            _command_total = None
+            return joined.decode("ascii", "replace")
+    return None
+
+
+def _event_sysex_bytes(event):
+    """Extract the sysex data from an FL Studio MIDI event."""
+    data = getattr(event, "sysex", None)
+    if data is None:
+        data = getattr(event, "sysex_data", None)
+    if data is None:
+        return None
+    try:
+        return bytes(bytearray(data))
+    except Exception:
+        return None
+
+
+def _handle_command_sysex(event):
+    """Feed a sysex event into the command assembler and execute a command."""
+    global _last_command_id
+    data = _event_sysex_bytes(event)
+    if data is None:
+        return False
+
+    text = _add_command_chunk(data)
+    if text is None:
+        return True  # a chunk of a larger command
+
+    try:
+        command = _json_loads(text)
+    except _JsonError as e:
+        print(f"[MCP] invalid MIDI command: {e}")
+        return True
+
+    request_id = command.get("id")
+    if request_id is not None and request_id == _last_command_id:
+        # The server may have delivered the same command through both the
+        # file and MIDI channels; execute it only once.
+        return True
+    _last_command_id = request_id
+
+    execute_command(command)
+    return True
+
+
+def execute_command(command):
+    """Execute a decoded command and send the response back."""
+    action = command.get("action", "")
+    params = command.get("params", {})
+    request_id = command.get("id")
+
+    response = {"success": False, "error": None}
+    try:
+        result = dispatch_command(action, params)
+        if isinstance(result, dict) and result.get("error"):
+            response = {"success": False, "error": result["error"], **result}
+        else:
+            response = {"success": True, **result}
+    except _JsonError as e:
+        response["error"] = f"Invalid JSON in command: {e}"
+    except Exception as e:
+        response["error"] = f"Error executing command: {e}"
+
+    if request_id is not None:
+        response["id"] = request_id
+
+    write_response(response)
+
+
+# =============================================================================
 # FILESYSTEM HELPERS
 #
 # `os` and `pathlib` are not available inside FL Studio's stripped
@@ -836,8 +958,22 @@ def OnDeInit():
 
 
 
+def OnSysEx(event):
+    """Receive a command sent over sysex (works with no file access)."""
+    _check_hot_reload()
+    if _handle_command_sysex(event):
+        event.handled = True
+
+
 def OnMidiMsg(event):
     _check_hot_reload()
+
+    # Some FL Studio versions deliver sysex here instead of OnSysEx.
+    if getattr(event, "midiId", getattr(event, "status", 0)) == 0xF0:
+        if _handle_command_sysex(event):
+            event.handled = True
+            return
+
     if event.midiId == 0x90 and event.data1 == TRIGGER_NOTE and event.data2 > 0:
         execute_pending_command()
         event.handled = True
@@ -853,8 +989,9 @@ def execute_pending_command():
     The command carries an ``id`` that is echoed back in the response, so the
     server can tell a fresh answer from a late one of an earlier command.
     """
+    global _last_command_id
+
     response = {"success": False, "error": None}
-    request_id = None
 
     try:
         # Read command file
@@ -866,28 +1003,20 @@ def execute_pending_command():
         command_text = _read_text(COMMAND_FILE)
         command = _json_loads(command_text)
 
-        action = command.get("action", "")
-        params = command.get("params", {})
         request_id = command.get("id")
+        if request_id is not None and request_id == _last_command_id:
+            # Already executed through the MIDI channel.
+            return
+        _last_command_id = request_id
 
-        # Execute command and get result.  A handler that reports an error
-        # did *not* succeed, so the flag has to say so -- the tools on the
-        # server side check `success` before they look at `error`.
-        result = dispatch_command(action, params)
-        if isinstance(result, dict) and result.get("error"):
-            response = {"success": False, "error": result["error"], **result}
-        else:
-            response = {"success": True, **result}
+        execute_command(command)
 
     except _JsonError as e:
         response["error"] = f"Invalid JSON in command file: {e}"
+        write_response(response)
     except Exception as e:
         response["error"] = f"Error executing command: {e}"
-
-    if request_id is not None:
-        response["id"] = request_id
-
-    write_response(response)
+        write_response(response)
 
 
 def write_response(response: dict):
