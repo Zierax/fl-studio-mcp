@@ -104,6 +104,9 @@ class FullyMidiMido(types.ModuleType):
             data = bytes(message.data)
             if data[:3] == COMMAND_MANUFACTURER:
                 self.controller.OnSysEx(FakeSysExEvent(bytes((0xF0,)) + data + bytes((0xF7,))))
+                # Command execution and MIDI response sending are deferred to OnIdle().
+                while self.controller._pending_commands or self.controller._pending_response_chunks:
+                    self.controller.OnIdle()
             else:
                 self.responses.append(data)
 
@@ -156,7 +159,10 @@ def test_a_sysex_command_is_executed(no_files):
     for chunk in encode_command(json.dumps(command)):
         controller.OnSysEx(FakeSysExEvent(chunk))
 
-    assert responses, "the controller must answer over MIDI"
+    assert not responses, "OnSysEx must defer execution and sending to OnIdle()"
+    controller.OnIdle()
+
+    assert responses, "the controller must answer over MIDI from OnIdle()"
     text = bytes(responses[0][1:-1][7:]).decode("ascii")
     response = json.loads(text)
     assert response["id"] == "cmd-1"
