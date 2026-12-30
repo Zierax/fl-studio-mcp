@@ -119,7 +119,7 @@ def _get_trigger_info(auto_trigger: bool) -> str:
         return f" Auto-trigger not supported on {trigger.platform}. Press the trigger key manually."
     if trigger_fl_studio():
         return " FL Studio triggered successfully."
-    return f" Warning: Could not trigger FL Studio. Press {trigger.keystroke} manually."
+    return f" Warning: Could not trigger FL Studio. Press {trigger.piano_roll_keystroke} manually."
 
 
 def register_piano_roll_tools(mcp: FastMCP) -> None:
@@ -334,7 +334,7 @@ def register_piano_roll_tools(mcp: FastMCP) -> None:
         if success:
             return "FL Studio triggered successfully. Notes should now appear in the piano roll."
         else:
-            return f"Failed to trigger FL Studio. Try pressing {trigger.keystroke} manually."
+            return f"Failed to trigger FL Studio. Try pressing {trigger.piano_roll_keystroke} manually."
 
     @mcp.tool()
     def fl_get_piano_roll_info() -> dict:
@@ -347,7 +347,9 @@ def register_piano_roll_tools(mcp: FastMCP) -> None:
         return {
             "platform": trigger.platform,
             "auto_trigger_supported": trigger.is_supported,
-            "trigger_keystroke": trigger.keystroke,
+            "trigger_keystroke": trigger.piano_roll_keystroke,
+            "piano_roll_keystroke": trigger.piano_roll_keystroke,
+            "control_plane_keystroke": trigger.control_plane_keystroke,
             "scripts_dir": str(_get_fl_scripts_dir()),
             "request_file": str(_get_request_file()),
             "state_file": str(_get_state_file()),
