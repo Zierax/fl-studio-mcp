@@ -495,6 +495,12 @@ MIDI_MANUFACTURER = bytes((0x7D, 0x4D, 0x43))
 #: refuses buffers larger than 1024 bytes, so stay well below that.
 MIDI_CHUNK_SIZE = 700
 
+#: Seconds before an incomplete incoming SysEx command assembly expires.
+COMMAND_ASSEMBLY_TIMEOUT = 2.0
+
+#: Outgoing framed SysEx response chunks drained one per OnIdle() call.
+_pending_response_chunks = []
+
 
 def _midi_out_available():
     """Return True when this script can send MIDI out to the server.
@@ -512,17 +518,8 @@ def _midi_out_available():
         return False
 
 
-def _send_response_over_midi(text):
-    """Send *text* back to the server as system exclusive messages.
-
-    The payload is ASCII (the JSON codec escapes everything above 0x7E),
-    which keeps every byte inside the 7-bit range MIDI data bytes allow.
-
-    Returns True when the response was handed to FL Studio's MIDI engine.
-    """
-    if not _midi_out_available():
-        return False
-
+def _build_response_messages(text):
+    """Build framed MIDI SysEx response messages for *text*."""
     payload = text.encode("ascii", "replace")
     total = len(payload)
     chunks = []
@@ -533,6 +530,7 @@ def _send_response_over_midi(text):
     if not chunks:
         chunks = [b""]
 
+    messages = []
     for index, chunk in enumerate(chunks):
         header = MIDI_MANUFACTURER + bytes((
             index & 0x7F,
@@ -540,13 +538,58 @@ def _send_response_over_midi(text):
             (total >> 7) & 0x7F,
             total & 0x7F,
         ))
-        message = bytes((0xF0,)) + header + chunk + bytes((0xF7,))
+        messages.append(bytes((0xF0,)) + header + chunk + bytes((0xF7,)))
+    return messages
+
+
+def _send_response_over_midi(text):
+    """Send *text* back to the server immediately as SysEx messages.
+
+    The payload is ASCII (the JSON codec escapes everything above 0x7E),
+    which keeps every byte inside the 7-bit range MIDI data bytes allow.
+
+    Returns True when the response was handed to FL Studio's MIDI engine.
+    """
+    if not _midi_out_available():
+        return False
+
+    for message in _build_response_messages(text):
         try:
             device.midiOutSysex(message)
         except Exception as e:
             print(f"[MCP] MIDI response failed: {e}")
             return False
 
+    return True
+
+
+def _enqueue_response_over_midi(text):
+    """Queue SysEx response chunks to be sent one per OnIdle() invocation."""
+    if not _midi_out_available():
+        return False
+
+    _pending_response_chunks.extend(_build_response_messages(text))
+    return True
+
+
+def _flush_one_response_chunk():
+    """Transmit a single queued SysEx response chunk, if one is pending.
+
+    Returns True when a chunk was attempted (whether or not it succeeded).
+    """
+    if not _pending_response_chunks:
+        return False
+
+    message = _pending_response_chunks.pop(0)
+    if not _midi_out_available():
+        _pending_response_chunks.clear()
+        return False
+
+    try:
+        device.midiOutSysex(message)
+    except Exception as e:
+        print(f"[MCP] MIDI response failed: {e}")
+        _pending_response_chunks.clear()
     return True
 
 
@@ -563,37 +606,103 @@ COMMAND_MANUFACTURER = bytes((0x7D, 0x4D, 0x52))
 
 _command_chunks = {}
 _command_total = None
+_command_started_at = None
 _last_command_id = None
+_current_command_id = None
+_pending_commands = []
+_is_executing_command = False
 
 
-def _parse_command_chunk(data):
-    """Parse one command chunk; return (index, total, payload) or None."""
+def _reset_command_assembly():
+    """Clear any partially assembled incoming SysEx command."""
+    global _command_chunks, _command_total, _command_started_at
+    _command_chunks = {}
+    _command_total = None
+    _command_started_at = None
+
+
+def _extract_sysex_body(data):
+    """Return SysEx bytes without optional leading 0xF0 / trailing 0xF7."""
     if not data:
-        return None
+        return b""
     body = data
     if body[0] == 0xF0:
         body = body[1:]
     if body and body[-1] == 0xF7:
         body = body[:-1]
+    return body
+
+
+def _is_response_sysex(data):
+    """Return True if *data* is an echoed outgoing MC response frame."""
+    body = _extract_sysex_body(data)
+    return len(body) >= 3 and body[:3] == MIDI_MANUFACTURER
+
+
+def _parse_command_chunk(data):
+    """Parse one command chunk; return (index, total, payload) or None."""
+    body = _extract_sysex_body(data)
     if len(body) < 7 or body[:3] != COMMAND_MANUFACTURER:
         return None
-    index = body[3] & 0x7F
+    if body[3] > 0x7F or body[4] > 0x7F or body[5] > 0x7F or body[6] > 0x7F:
+        return None
+    index = body[3]
     total = (body[4] << 14) | (body[5] << 7) | body[6]
     return index, total, body[7:]
 
 
 def _add_command_chunk(data):
-    """Add a command chunk; return the full command text when complete."""
-    global _command_chunks, _command_total
+    """Add a command chunk; return the full command text when complete.
+
+    Validates chunk framing, handles duplicates safely, expires stale
+    incomplete assemblies after ``COMMAND_ASSEMBLY_TIMEOUT`` seconds, and
+    resets state on completion, invalid input, or mismatch.
+    """
+    global _command_total, _command_started_at
 
     parsed = _parse_command_chunk(data)
     if parsed is None:
         return None
     index, total, payload = parsed
 
-    if _command_total is None or _command_total != total:
-        _command_chunks = {}
+    # Reject structurally invalid chunk metadata or payloads.
+    if total < 0 or len(payload) > total:
+        _reset_command_assembly()
+        return None
+    if total == 0 and (index != 0 or len(payload) != 0):
+        _reset_command_assembly()
+        return None
+    if total > 0 and len(payload) == 0:
+        _reset_command_assembly()
+        return None
+
+    now = _now()
+    # Expire incomplete assemblies that sat around too long.
+    if (
+        _command_started_at is not None
+        and _time is not None
+        and (now - _command_started_at) > COMMAND_ASSEMBLY_TIMEOUT
+    ):
+        _reset_command_assembly()
+
+    # A different declared total means a new command started; never mix chunks.
+    if _command_total is not None and _command_total != total:
+        _reset_command_assembly()
+
+    if _command_total is None:
         _command_total = total
+        _command_started_at = now
+
+    # Handle duplicate chunk indices safely.
+    if index in _command_chunks:
+        if _command_chunks[index] != payload:
+            _reset_command_assembly()
+        return None
+
+    accumulated = sum(len(chunk) for chunk in _command_chunks.values()) + len(payload)
+    if accumulated > _command_total:
+        _reset_command_assembly()
+        return None
 
     _command_chunks[index] = payload
 
@@ -601,9 +710,10 @@ def _add_command_chunk(data):
     if count > 0 and all(i in _command_chunks for i in range(count)):
         joined = b"".join(_command_chunks[i] for i in range(count))
         if len(joined) == _command_total:
-            _command_chunks = {}
-            _command_total = None
+            _reset_command_assembly()
             return joined.decode("ascii", "replace")
+        if len(joined) > _command_total:
+            _reset_command_assembly()
     return None
 
 
@@ -620,16 +730,40 @@ def _event_sysex_bytes(event):
         return None
 
 
+def _is_duplicate_command_id(request_id):
+    """Return True if *request_id* already executed, is running, or is queued."""
+    if request_id is None:
+        return False
+    if request_id == _last_command_id or request_id == _current_command_id:
+        return True
+    for pending in _pending_commands:
+        if pending.get("id") == request_id:
+            return True
+    return False
+
+
 def _handle_command_sysex(event):
-    """Feed a sysex event into the command assembler and execute a command."""
-    global _last_command_id
+    """Classify a SysEx event and enqueue complete MR commands for OnIdle().
+
+    Outgoing echoed MC response frames are explicitly recognised and marked
+    handled without being parsed as commands.  Incomplete but valid MR chunks
+    are buffered and marked handled without executing or enqueueing anything.
+    """
     data = _event_sysex_bytes(event)
     if data is None:
         return False
 
+    # Explicitly consume echoed outgoing response frames (MC).
+    if _is_response_sysex(data):
+        return True
+
+    body = _extract_sysex_body(data)
+    if len(body) < 3 or body[:3] != COMMAND_MANUFACTURER:
+        return False
+
     text = _add_command_chunk(data)
     if text is None:
-        return True  # a chunk of a larger command
+        return True  # incomplete chunk or rejected/duplicate MR frame
 
     try:
         command = _json_loads(text)
@@ -637,23 +771,32 @@ def _handle_command_sysex(event):
         print(f"[MCP] invalid MIDI command: {e}")
         return True
 
-    request_id = command.get("id")
-    if request_id is not None and request_id == _last_command_id:
-        # The server may have delivered the same command through both the
-        # file and MIDI channels; execute it only once.
+    if not isinstance(command, dict):
+        print("[MCP] invalid MIDI command: expected JSON object")
         return True
-    _last_command_id = request_id
 
-    execute_command(command)
+    request_id = command.get("id")
+    if _is_duplicate_command_id(request_id):
+        # Deduplicate echoed commands or duplicates delivered via both channels.
+        return True
+
+    _pending_commands.append(command)
     return True
 
 
-def execute_command(command):
-    """Execute a decoded command and send the response back."""
+def execute_command(command, defer_midi=False):
+    """Execute a decoded command and send (or enqueue) the response."""
+    global _last_command_id, _current_command_id, _is_executing_command
+
+    if _is_executing_command:
+        return False
+
     action = command.get("action", "")
     params = command.get("params", {})
     request_id = command.get("id")
 
+    _is_executing_command = True
+    _current_command_id = request_id
     response = {"success": False, "error": None}
     try:
         result = dispatch_command(action, params)
@@ -665,11 +808,16 @@ def execute_command(command):
         response["error"] = f"Invalid JSON in command: {e}"
     except Exception as e:
         response["error"] = f"Error executing command: {e}"
+    finally:
+        if request_id is not None:
+            _last_command_id = request_id
+        _current_command_id = None
+        _is_executing_command = False
 
     if request_id is not None:
         response["id"] = request_id
 
-    write_response(response)
+    return write_response(response, defer_midi=defer_midi)
 
 
 # =============================================================================
@@ -831,6 +979,23 @@ def _probe_file_access():
     return result
 
 
+_FILE_ACCESS_CACHE = None
+
+
+def _get_file_access(refresh=False):
+    """Return cached file-access probe results (probing once unless refreshed)."""
+    global _FILE_ACCESS_CACHE
+    if refresh or _FILE_ACCESS_CACHE is None:
+        _FILE_ACCESS_CACHE = _probe_file_access()
+    return _FILE_ACCESS_CACHE
+
+
+def _file_write_available():
+    """Return True when cached file-access probe shows writes are allowed."""
+    access = _get_file_access()
+    return bool(access.get("write_existing") or access.get("truncate"))
+
+
 def _discover_script_dir():
     """Find the folder this script lives in.
 
@@ -929,11 +1094,9 @@ def OnInit():
             "folder that holds mcp_command.json / mcp_response.json."
         )
 
-    # What can this interpreter actually do?  FL Studio 21 has a read-only
-    # filesystem, so the response has to travel over MIDI there.  Print the
-    # answer at start-up: the Script output panel is the only channel that
-    # always works.
-    access = _probe_file_access()
+    # Probe and cache file-access capability once at startup so FL Studio 21
+    # does not trigger failing file writes on every command.
+    access = _get_file_access(refresh=True)
     if access["write_existing"] or access["truncate"]:
         print("[MCP] file access: response file channel available")
     else:
@@ -954,20 +1117,20 @@ def OnInit():
 
 
 def OnDeInit():
+    _reset_command_assembly()
+    _pending_commands.clear()
+    _pending_response_chunks.clear()
     print("FL Studio MCP Controller deinitialized")
 
 
 
 def OnSysEx(event):
-    """Receive a command sent over sysex (works with no file access)."""
-    _check_hot_reload()
+    """Identify, parse, and enqueue SysEx commands without executing them."""
     if _handle_command_sysex(event):
         event.handled = True
 
 
 def OnMidiMsg(event):
-    _check_hot_reload()
-
     # Some FL Studio versions deliver sysex here instead of OnSysEx.
     if getattr(event, "midiId", getattr(event, "status", 0)) == 0xF0:
         if _handle_command_sysex(event):
@@ -982,6 +1145,22 @@ def OnMidiMsg(event):
 def OnIdle():
     _check_hot_reload()
 
+    if _is_executing_command:
+        return
+
+    # Drain any remaining response chunks first (one chunk per OnIdle call).
+    if _pending_response_chunks:
+        _flush_one_response_chunk()
+        return
+
+    # Execute at most one queued command per OnIdle call in strict FIFO order.
+    if _pending_commands:
+        command = _pending_commands.pop(0)
+        execute_command(command, defer_midi=True)
+        # Transmit the first chunk on the same tick for single-chunk latency.
+        if _pending_response_chunks:
+            _flush_one_response_chunk()
+
 
 def execute_pending_command():
     """Read command from JSON file, execute it, and write response.
@@ -989,8 +1168,6 @@ def execute_pending_command():
     The command carries an ``id`` that is echoed back in the response, so the
     server can tell a fresh answer from a late one of an earlier command.
     """
-    global _last_command_id
-
     response = {"success": False, "error": None}
 
     try:
@@ -1004,10 +1181,9 @@ def execute_pending_command():
         command = _json_loads(command_text)
 
         request_id = command.get("id")
-        if request_id is not None and request_id == _last_command_id:
-            # Already executed through the MIDI channel.
+        if _is_duplicate_command_id(request_id):
+            # Already executed or queued through the MIDI channel.
             return
-        _last_command_id = request_id
 
         execute_command(command)
 
@@ -1019,21 +1195,33 @@ def execute_pending_command():
         write_response(response)
 
 
-def write_response(response: dict):
+def write_response(response: dict, defer_midi: bool = False):
     """Send the response back to the server.
 
-    The file channel is tried first because it is the cheapest.  If this
-    build of FL Studio refuses to write files the response goes out over
-    MIDI instead -- the server listens on both.
+    Uses the cached file-access capability from ``OnInit()``.  When file
+    writes are blocked (FL Studio 21), skips the failing file attempts and
+    goes straight to MIDI SysEx.  When ``defer_midi=True`` (used by
+    ``OnIdle()``), chunks are queued so at most one chunk is transmitted per
+    ``OnIdle()`` tick.
     """
     text = _json_dumps(response, indent=2)
 
-    ok, error = _write_text(RESPONSE_FILE, text)
-    if ok:
-        return True
+    if _file_write_available():
+        ok, error = _write_text(RESPONSE_FILE, text)
+        if ok:
+            return True
+        # File writes unexpectedly failed; disable future attempts.
+        access = _get_file_access()
+        access["write_existing"] = False
+        access["truncate"] = False
+        access["error"] = error
+    else:
+        error = _get_file_access().get("error") or "File access disabled"
 
-    if _send_response_over_midi(text):
-        print("[MCP] response sent over MIDI (file writes unavailable)")
+    sender = _enqueue_response_over_midi if defer_midi else _send_response_over_midi
+    if sender(text):
+        if not defer_midi:
+            print("[MCP] response sent over MIDI (file writes unavailable)")
         return True
 
     print(f"Error writing response: {error}")
@@ -2620,7 +2808,7 @@ def handle_system_diagnostics(params: dict) -> dict:
     diagnostics["response_file_exists"] = _file_exists(RESPONSE_FILE)
 
     # What this interpreter allows, and which response channel is in use.
-    diagnostics["file_access"] = _probe_file_access()
+    diagnostics["file_access"] = _get_file_access()
     diagnostics["midi_out_assigned"] = _midi_out_available()
     diagnostics["response_channel"] = (
         "file" if diagnostics["file_access"].get("write_existing")
